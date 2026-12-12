@@ -57,7 +57,7 @@ final class CodexAccountsTests: XCTestCase {
 
         let collected = await BackgroundCollector.collectOnce(
             defaults: defaults, historyDirectory: historyDirectory(for: .secondaryCodex), widgetStore: store,
-            account: .secondaryCodex, fetchUsage: { secondaryReading }
+            account: .secondaryCodex, fetchUsage: { .fetched(secondaryReading) }
         )
         XCTAssertTrue(collected)
         XCTAssertEqual(store.read()?.window?.remainingPercent, 85)
@@ -163,7 +163,7 @@ final class CodexAccountsTests: XCTestCase {
         XCTAssertEqual(monitor.syncFolderName, "sync")
 
         let collected = await BackgroundCollector.collectOnce(
-            defaults: defaults, historyDirectory: local, account: .secondaryCodex, fetchUsage: { collector }
+            defaults: defaults, historyDirectory: local, account: .secondaryCodex, fetchUsage: { .fetched(collector) }
         )
         XCTAssertTrue(collected)
         await monitor.refresh()
@@ -176,7 +176,7 @@ final class CodexAccountsTests: XCTestCase {
         ))
 
         let recordedUnknown = await BackgroundCollector.collectOnce(
-            defaults: defaults, historyDirectory: local, account: .secondaryCodex, fetchUsage: { unknown }
+            defaults: defaults, historyDirectory: local, account: .secondaryCodex, fetchUsage: { .fetched(unknown) }
         )
         XCTAssertFalse(recordedUnknown)
         await monitor.refresh()

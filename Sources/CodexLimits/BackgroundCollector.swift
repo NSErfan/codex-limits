@@ -1,9 +1,8 @@
 import Foundation
 import CodexWidgetKit
 
-/// Headless mode run by the bundled LaunchAgent: records one usage sample into
-/// the shared history store and exits, so the charts keep their shape over
-/// periods when the menu bar app is closed.
+/// The bundled LaunchAgent checks enabled accounts, applies opted-in resets
+/// and records usage without starting the menu-bar app.
 enum BackgroundCollector {
     static let argument = "--collect"
     static let installationIDKey = "collectorHistoryInstallationID"
@@ -12,18 +11,7 @@ enum BackgroundCollector {
         arguments.dropFirst().contains(argument)
     }
 
-    static func runBlocking() -> Int32 {
-        let outcome = OutcomeBox()
-        let finished = DispatchSemaphore(value: 0)
-        Task.detached {
-            outcome.set(await collectOnce())
-            finished.signal()
-        }
-        finished.wait()
-        return outcome.get() ? 0 : 1
-    }
-
-    private static func collectOnce() async -> Bool {
+    static func collectOnce() async -> Bool {
         // Must precede any preference or history access.
         LegacyBundleMigration.run()
         return await collectEnabledAccounts(defaults: .standard) { account in
@@ -32,10 +20,7 @@ enum BackgroundCollector {
                 historyDirectory: UsageMonitor.historyDirectory(account: account),
                 account: account,
                 fetchUsage: {
-                    switch try await scheduledFetch(provider: account.provider, fetch: { try await account.fetchUsage() }) {
-                    case let .fetched(snapshot, _), let .cached(snapshot, _): snapshot
-                    case let .deferred(error, _, _): throw error
-                    }
+                    try await scheduledFetch(provider: account.provider, fetch: { try await account.fetchUsage() })
                 }
             )
         }
@@ -74,45 +59,69 @@ enum BackgroundCollector {
         return try await fetch()
     }
 
+    @MainActor
     static func collectOnce(
         defaults: UserDefaults,
         historyDirectory: URL,
         widgetStore: WeeklyWidgetStore? = nil,
         account: UsageAccount = .primaryCodex,
-        fetchUsage: @Sendable () async throws -> UsageSnapshot
+        resetDirectory: URL = BankedResetCoordinator.sharedDirectory,
+        consumeReset: @escaping CodexClient.ConsumeReset = CodexClient.redeem,
+        fetchUsage: @Sendable () async throws -> UsageFetchResult
     ) async -> Bool {
-        guard let snapshot = try? await fetchUsage(),
-              let location = account.historyLocation(at: historyDirectory, subscription: snapshot.subscriptionKey)
+        guard let result = try? await fetchUsage() else { return false }
+        let snapshot: UsageSnapshot
+        let updated: UsageSnapshot?
+        switch result {
+        case let .fetched(fresh, _):
+            snapshot = fresh
+            let resets = BankedResetCoordinator(account: account, defaults: defaults, directory: resetDirectory,
+                                                consumeReset: consumeReset)
+            updated = await resets.check(fresh, isActive: {
+                defaults.bool(forKey: BackgroundCollection.preferenceKey)
+            }, fetchUsage: fetchUsage)?.updated
+        case let .cached(saved, _):
+            snapshot = saved
+            updated = nil
+        case .deferred:
+            return false
+        }
+
+        guard let location = account.historyLocation(at: historyDirectory, subscription: snapshot.subscriptionKey)
         else { return false }
         let provider = account.provider
-        let window = snapshot.mainLimit.window
-        let sample = UsageSample(
-            observedAt: snapshot.fetchedAt,
-            remainingPercent: window.remainingPercent,
-            resetsAt: window.resetsAt,
-            durationMinutes: window.durationMinutes
-        )
         let history = UsageHistory(
             localDirectory: location.directory,
             installationID: installationID(in: defaults)
         )
-        let recorded = await history.record(sample)
         let periodHistory = UsagePeriodHistory(
             localDirectory: location.directory,
             installationID: installationID(in: defaults),
             provider: provider
         )
-        let periods = await periodHistory.record(snapshot)
+        var success = true
+        for reading in [snapshot, updated].compactMap({ $0 }) {
+            let window = reading.mainLimit.window
+            let sample = UsageSample(
+                observedAt: reading.fetchedAt,
+                remainingPercent: window.remainingPercent,
+                resetsAt: window.resetsAt,
+                durationMinutes: window.durationMinutes
+            )
+            let recorded = await history.record(sample)
+            let periods = await periodHistory.record(reading)
+            if recorded.errorMessage != nil || periods.errorMessage != nil { success = false }
+        }
         if account.publishesWeeklyWidget {
             let store = widgetStore ?? .shared(provider: provider) ?? WeeklyWidgetStore(
                 directory: historyDirectory.appendingPathComponent("WeeklyWidget", isDirectory: true),
                 provider: provider
             )
-            WeeklyWidgetPublisher.publish(snapshot, writer: .collector, store: store,
+            WeeklyWidgetPublisher.publish(updated ?? snapshot, writer: .collector, store: store,
                                           safetyBuffer: defaults.object(forKey: UsageMonitor.safetyBufferKey) as? Double ?? 3,
                                           provider: provider)
         }
-        return recorded.errorMessage == nil && periods.errorMessage == nil
+        return success
     }
 
     /// The collector writes under its own history installation so its files
@@ -125,22 +134,5 @@ enum BackgroundCollector {
         let created = UUID().uuidString.lowercased()
         defaults.set(created, forKey: installationIDKey)
         return created
-    }
-
-    private final class OutcomeBox: @unchecked Sendable {
-        private let lock = NSLock()
-        private var stored = false
-
-        func set(_ value: Bool) {
-            lock.lock()
-            stored = value
-            lock.unlock()
-        }
-
-        func get() -> Bool {
-            lock.lock()
-            defer { lock.unlock() }
-            return stored
-        }
     }
 }

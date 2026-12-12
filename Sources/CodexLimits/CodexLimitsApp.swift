@@ -12,7 +12,7 @@ struct CodexLimitsApp: App {
         // Must precede any preference or history access.
         LegacyBundleMigration.run()
         LoginItem.enableByDefault()
-        BackgroundCollection.enableByDefault()
+        BackgroundCollection.registerIfNeeded()
         let providers = UsageProviders()
         let login = ProviderLoginSession(providers: providers)
         let appearance = AppearanceSettings()
@@ -77,7 +77,10 @@ struct CodexLimitsApp: App {
 enum CodexLimitsMain {
     @MainActor static func main() {
         if BackgroundCollector.shouldRun(arguments: CommandLine.arguments) {
-            exit(BackgroundCollector.runBlocking())
+            // Redemption rechecks consent on the main actor. Keep its queue
+            // available while the collector waits for the CLI.
+            Task { exit(await BackgroundCollector.collectOnce() ? 0 : 1) }
+            dispatchMain()
         }
         CodexLimitsApp.main()
     }

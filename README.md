@@ -244,7 +244,7 @@ Choose **7 days** for a scrollable week of the selected period's recorded histor
 
 When Codex reports banked resets, select an eligible reset from the **Banked resets** menu or its chart marker to pace toward its expiry. Select it again to return to the scheduled reset. This changes the pacing calculation, including **Today’s pace**; it does not redeem the reset. Desktop widgets continue to use the scheduled window reset.
 
-**Settings → Accounts → Automatically use expiring banked resets** is a separate opt-in for each Codex account and subscription. It is off by default. Turning it on checks usage immediately. While the menu-bar app is running, each fresh check can spend the earliest expiring banked reset during its final 60 minutes. The background history collector never spends resets.
+**Settings → Accounts → Automatically use expiring banked resets** is a separate opt-in for each Codex account and subscription. It is off by default. Turning it on checks usage immediately. Each fresh check can spend the earliest expiring banked reset during its final 60 minutes. With **Settings → Background updates → Check usage while the app is closed** enabled, these checks continue about every 15 minutes after you quit. Turning off background updates limits automatic use to the running app.
 
 The app compares the usable weekly balance divided by the time until the scheduled reset with a full allowance spread over seven days. It subtracts your reserve from both balances and ignores custom pacing targets and the five-hour balance. It spends a credit only if the new pace is higher. With a 3% reserve and 25% left, two days remaining gives you 11% per day, so resetting to about 13.86% per day helps. With one day left you have 22% per day, so it keeps the credit.
 
@@ -293,7 +293,9 @@ when their saved window can be identified unambiguously.
 
 ## Background collection
 
-In Settings, **Collect usage while the app is closed** controls a bundled background helper. On first app launch, Codex Limits attempts to register it automatically; macOS may require approval in **System Settings → Login Items**. Settings reports when approval is needed or registration fails.
+In **Settings → Background updates**, **Check usage while the app is closed** controls a bundled background helper. On first app launch, Codex Limits attempts to register it automatically; macOS may require approval in **System Settings → Login Items**. Settings reports when approval is needed or registration fails.
+
+For automatic banked resets, leave your Mac awake, signed in and online. The helper cannot run while the Mac is off, and a reset can expire during sleep. The app and helper coordinate attempts per subscription on this Mac. If a reply is lost, neither tries again until that credit expires. The last attempt is shown under **Settings → Accounts**. The local record stores the time, expiry and result, not the credit ID.
 
 The helper runs a single collection on a 15-minute schedule, writing five-hour, weekly, and Copilot monthly histories and weekly widget data. Codex and Copilot keep their ten-minute menu-app schedule. Claude's app and collector share cached readings, request spacing, and failure cooldowns, so simultaneous checks send only one request. Each turned-on provider is checked independently, so one provider’s failed login does not prevent the others from updating; turned-off providers are skipped. Background execution depends on macOS scheduling and valid provider credentials; it is not continuous polling while the Mac sleeps.
 

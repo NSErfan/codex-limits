@@ -26,7 +26,7 @@ final class BackgroundCollectorTests: XCTestCase {
         let success = await BackgroundCollector.collectOnce(
             defaults: context.defaults,
             historyDirectory: context.historyDirectory,
-            fetchUsage: { snapshot }
+            fetchUsage: { .fetched(snapshot) }
         )
 
         XCTAssertTrue(success)
@@ -147,7 +147,7 @@ final class BackgroundCollectorTests: XCTestCase {
         _ = await BackgroundCollector.collectOnce(
             defaults: context.defaults,
             historyDirectory: context.historyDirectory,
-            fetchUsage: { Self.snapshot(remainingPercent: 50) }
+            fetchUsage: { .fetched(Self.snapshot(remainingPercent: 50)) }
         )
 
         XCTAssertEqual(context.defaults.data(forKey: "usageState"), storedState)
@@ -165,7 +165,7 @@ final class BackgroundCollectorTests: XCTestCase {
         _ = await BackgroundCollector.collectOnce(
             defaults: context.defaults,
             historyDirectory: context.historyDirectory,
-            fetchUsage: { collected }
+            fetchUsage: { .fetched(collected) }
         )
 
         let monitor = UsageMonitor(

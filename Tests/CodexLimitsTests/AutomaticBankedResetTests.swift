@@ -5,11 +5,93 @@
 //  Created by Erfan on 12/12/26.
 //
 
+import CodexWidgetKit
 import XCTest
 @testable import CodexLimits
 
 @MainActor
 final class AutomaticBankedResetTests: XCTestCase {
+    func testCollectorRecordsResetAndAppSeesItsResultOnRelaunch() async throws {
+        let fixture = Fixture()
+        defer { fixture.cleanUp() }
+        await fixture.enableResets()
+        fixture.restoresAllowance = true
+        let collected = await fixture.collect()
+        XCTAssertTrue(collected)
+        XCTAssertEqual(try fixture.requests().count, 1)
+        let history = UsageHistory(localDirectory: fixture.directory, installationID: "reader")
+        let samples = await history.load().samples
+        // Initial app reading, then both sides of the collector's redemption.
+        XCTAssertEqual(samples.map(\.remainingPercent), [10, 10, 100])
+        XCTAssertEqual(fixture.widgetStore.read()?.window?.remainingPercent, 100)
+        XCTAssertTrue(fixture.monitor().resetMessage?.contains("used automatically") == true)
+    }
+
+    func testCollectorAndMenuCannotSpendConcurrentlyOrRetryAfterLostReply() async throws {
+        let fixture = Fixture()
+        defer { fixture.cleanUp() }
+        await fixture.enableResets()
+        fixture.reply = nil
+        fixture.beforeAuthorization = { await fixture.monitor().refresh() }
+        _ = await fixture.collect()
+        let relaunched = fixture.monitor()
+        XCTAssertTrue(relaunched.resetMessage?.contains("Couldn’t confirm") == true)
+        await relaunched.refresh()
+        _ = await fixture.collect()
+        XCTAssertEqual(fixture.attempts, 1)
+        XCTAssertEqual(try fixture.requests().count, 1)
+    }
+
+    func testCollectorRequiresBothPreferencesAndFreshUsage() async {
+        let fixture = Fixture()
+        defer { fixture.cleanUp() }
+        fixture.defaults.set(true, forKey: BackgroundCollection.preferenceKey)
+        _ = await fixture.collect()
+        await fixture.enableResets()
+        fixture.cached = true
+        _ = await fixture.collect()
+        fixture.cached = false
+        fixture.defaults.set(false, forKey: BackgroundCollection.preferenceKey)
+        _ = await fixture.collect()
+        XCTAssertEqual(fixture.attempts, 0)
+        await fixture.monitor().refresh()
+        XCTAssertEqual(fixture.attempts, 1, "Disabling the helper must not turn off the menu app")
+    }
+
+    func testCollectorRechecksConsentBeforeSendingRequest() async throws {
+        let fixture = Fixture()
+        defer { fixture.cleanUp() }
+        await fixture.enableResets()
+        fixture.beforeAuthorization = {
+            fixture.defaults.set(false, forKey: BackgroundCollection.preferenceKey)
+        }
+        let collected = await fixture.collect()
+        XCTAssertTrue(collected)
+        XCTAssertEqual(fixture.attempts, 1)
+        XCTAssertTrue(try fixture.requests().isEmpty)
+        XCTAssertEqual(fixture.widgetStore.read()?.window?.remainingPercent, 10)
+    }
+
+    func testSecondProfileOptInAndReservationAreRespectedAcrossProfiles() async throws {
+        let fixture = Fixture()
+        defer { fixture.cleanUp() }
+        fixture.defaults.set(true, forKey: UsageAccount.secondCodexEnabledKey)
+        fixture.defaults.set(true, forKey: BackgroundCollection.preferenceKey)
+        let second = fixture.monitor(account: .secondaryCodex)
+        await second.refresh()
+        second.setAutomaticResetEnabled(true)
+        _ = await fixture.collect()
+        XCTAssertEqual(fixture.attempts, 0)
+        _ = await fixture.collect(account: .secondaryCodex)
+        XCTAssertEqual(fixture.profile, .secondary)
+        let first = fixture.monitor()
+        await first.refresh()
+        first.setAutomaticResetEnabled(true)
+        await first.refresh()
+        XCTAssertEqual(fixture.attempts, 1)
+        XCTAssertEqual(try fixture.requests().count, 1)
+    }
+
     func testOptInPersistsAndRedeemsOnlySoonestCreditThenReadsBackUsage() async throws {
         let fixture = Fixture()
         defer { fixture.cleanUp() }
@@ -83,24 +165,46 @@ final class AutomaticBankedResetTests: XCTestCase {
         let suite = UUID().uuidString
         lazy var defaults = UserDefaults(suiteName: suite)!
         lazy var directory = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+        lazy var widgetStore = WeeklyWidgetStore(directory: directory.appendingPathComponent("widget"))
+        lazy var resetDirectory = directory.appendingPathComponent("BankedResets")
+        var beforeAuthorization: (() async -> Void)?
         var workspace = "workspace"
         enum Change { case subscription, pace }
         var change: Change?
         var cached = false
         var attempts = 0
+        var profile: CodexProfile?
         var restoresAllowance = false
         var reply: String? = #"{"id":5,"result":{"outcome":"reset"}}"#
         private let input = Pipe()
         private let output = Pipe()
 
+        func enableResets() async {
+            let app = monitor()
+            await app.refresh()
+            app.setAutomaticResetEnabled(true)
+            defaults.set(true, forKey: BackgroundCollection.preferenceKey)
+        }
+
+        func collect(account: UsageAccount = .primaryCodex) async -> Bool {
+            await BackgroundCollector.collectOnce(
+                defaults: defaults, historyDirectory: directory, widgetStore: widgetStore, account: account,
+                resetDirectory: resetDirectory, consumeReset: consumeReset, fetchUsage: { await self.fetch() }
+            )
+        }
+
+        private var consumeReset: CodexClient.ConsumeReset {
+            { profile, authorize in
+                let connection = try await self.connection(profile: profile)
+                return try await CodexClient.consumeReset(on: connection, authorize: authorize)
+            }
+        }
+
         func monitor(account: UsageAccount = .primaryCodex) -> UsageMonitor {
             UsageMonitor(
                 account: account, defaults: defaults, historyDirectory: directory,
                 fetchResult: { await self.fetch() },
-                consumeReset: { _, authorize in
-                    let connection = try await self.connection()
-                    return try await CodexClient.consumeReset(on: connection, authorize: authorize)
-                },
+                resetDirectory: resetDirectory, consumeReset: consumeReset,
                 startsAutomatically: false
             )
         }
@@ -132,8 +236,12 @@ final class AutomaticBankedResetTests: XCTestCase {
             """
         }
 
-        private func connection() throws -> CodexAppServerConnection {
+        private func connection(profile: CodexProfile) async throws -> CodexAppServerConnection {
             attempts += 1
+            self.profile = profile
+            let callback = beforeAuthorization
+            beforeAuthorization = nil
+            await callback?()
             if change == .subscription { workspace = "other" }
             let responses = [
                 #"{"id":1,"result":{}}"#, limits(used: change == .pace ? 1 : 90),

@@ -402,12 +402,13 @@ enum CodexClient {
         throw CodexClientError.invalidResponse
     }
 
-    enum ResetOutcome: String, Decodable, Sendable {
+    enum ResetOutcome: String, Codable, Sendable {
         case reset, nothingToReset, noCredit, alreadyRedeemed
     }
 
     typealias AuthorizeReset = @MainActor @Sendable (UsageSnapshot) -> String?
     typealias ConsumeReset = @Sendable (CodexProfile, @escaping AuthorizeReset) async throws -> ResetOutcome?
+    static let redeem: ConsumeReset = { try await consumeReset(profile: $0, authorize: $1) }
 
     // Recheck the subscription and pace on the connection that will spend the
     // credit. A write must never enter the usage reader's automatic retry loop.

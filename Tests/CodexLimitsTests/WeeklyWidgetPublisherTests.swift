@@ -150,7 +150,7 @@ final class WeeklyWidgetPublisherTests: XCTestCase {
         let usage = snapshot()
         let success = await BackgroundCollector.collectOnce(
             defaults: defaults, historyDirectory: folder.appendingPathComponent("history"),
-            widgetStore: store, fetchUsage: { usage }
+            widgetStore: store, fetchUsage: { .fetched(usage) }
         )
         XCTAssertTrue(success)
         XCTAssertEqual(store.read()?.window?.remainingPercent, 68)

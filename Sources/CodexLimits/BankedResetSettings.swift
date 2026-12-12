@@ -23,7 +23,8 @@ struct BankedResetSettings: View {
         .disabled(snapshot.subscriptionKey == nil || (monitor.requiresLogin && !monitor.automaticResetEnabled))
 
         VStack(alignment: .leading, spacing: 4) {
-            Text("Checks now and on refresh while the app is running. Uses a banked reset in its last hour only if starting a new week gives you more per day after your reserve. This replaces your scheduled reset.")
+            Text("Checks now and on refresh. Uses a banked reset in its last hour only if a new week gives you more per day after your reserve. This replaces your scheduled reset.")
+            Text("With Background updates on, checks continue after you quit while your Mac is awake.")
             if snapshot.subscriptionKey == nil {
                 Text("Update Codex CLI and refresh to identify this subscription.")
             } else if let weekly = snapshot.limit(for: .weekly, provider: .codex)?.window,

@@ -242,7 +242,7 @@ final class UsagePeriodHistoryTests: XCTestCase {
                 historyDirectory: context.historyDirectory(provider: provider),
                 widgetStore: context.widgetStore(provider: provider),
                 account: UsageAccount(provider: provider),
-                fetchUsage: { snapshot }
+                fetchUsage: { .fetched(snapshot) }
             )
 
             XCTAssertTrue(collected)

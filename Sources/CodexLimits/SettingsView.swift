@@ -107,22 +107,27 @@ struct SettingsView: View {
             }
 
             Section("Background updates") {
-                Toggle("Record usage while the app is closed", isOn: Binding(
+                Toggle("Check usage while the app is closed", isOn: Binding(
                     get: { collectInBackground },
                     set: updateBackgroundCollection
                 ))
 
-                Text("Checks for usage about every 15 minutes while the app is closed to help fill your usage history.")
+                Text("About every 15 minutes while your Mac is awake, records usage and checks for expiring banked resets on accounts with automatic use enabled.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
 
-                if BackgroundCollection.service.status == .requiresApproval {
+                if collectInBackground, BackgroundCollection.service.status == .requiresApproval {
                     Label(
                         "Allow Codex Limits to run in the background in System Settings to enable these updates.",
                         systemImage: "exclamationmark.triangle"
                     )
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                } else if collectInBackground, BackgroundCollection.service.status != .enabled {
+                    Label("Background updates aren’t running. Turn them off and on again to retry registration.",
+                          systemImage: "exclamationmark.triangle")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
 
                 if let backgroundCollectionError {
@@ -221,20 +226,19 @@ enum BackgroundCollection {
         SMAppService.agent(plistName: agentPlistName)
     }
 
-    static func enableByDefault() {
+    static func registerIfNeeded() {
         let defaults = UserDefaults.standard
-        guard defaults.object(forKey: preferenceKey) == nil else { return }
+        // An app update can leave the saved preference on without a registered agent.
+        guard defaults.object(forKey: preferenceKey) == nil || defaults.bool(forKey: preferenceKey) else { return }
         // Registration pins the agent to this bundle's location, so a bare
         // `swift run` binary must not claim it before the installed app can.
         guard Bundle.main.bundleURL.pathExtension == "app" else { return }
-        do {
-            if service.status != .enabled {
-                try service.register()
-            }
-            defaults.set(true, forKey: preferenceKey)
-        } catch {
-            defaults.set(false, forKey: preferenceKey)
-        }
+        defaults.set(true, forKey: preferenceKey)
+        let agent = service
+        let status = agent.status
+        guard status == .notRegistered || status == .notFound else { return }
+        // Settings shows registration failures separately from the user's preference.
+        try? agent.register()
     }
 }
 
