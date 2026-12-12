@@ -6,14 +6,7 @@ enum CodexClient {
     private static let timeoutNanoseconds: UInt64 = 15_000_000_000
     static func fetch(profile: CodexProfile = .primary) async throws -> UsageSnapshot {
         guard let executable = ProviderExecutable.path(for: .codex) else { throw CodexClientError.cliNotFound }
-        let base = ProcessInfo.processInfo.environment
-        let environment: [String: String]
-        if profile == .secondary {
-            try CodexProfile.prepareSecondaryHome(environment: base)
-            environment = CodexProfile.secondaryEnvironment(home: CodexProfile.secondaryHome, base: base)
-        } else {
-            environment = base
-        }
+        let environment = try environment(for: profile)
         return try await fetch(
             executablePaths: [executable],
             isExecutable: FileManager.default.isExecutableFile(atPath:),
@@ -21,6 +14,15 @@ enum CodexClient {
             timeoutNanoseconds: timeoutNanoseconds,
             makeConnection: { makeLiveConnection(using: $0, environment: environment) }
         )
+    }
+
+    private static func environment(for profile: CodexProfile) throws -> [String: String] {
+        let base = ProcessInfo.processInfo.environment
+        if profile == .secondary {
+            try CodexProfile.prepareSecondaryHome(environment: base)
+            return CodexProfile.secondaryEnvironment(home: CodexProfile.secondaryHome, base: base)
+        }
+        return base
     }
 
     static func fetch(
@@ -37,11 +39,8 @@ enum CodexClient {
         return try await retryOnceAfterFailure(
             delayNanoseconds: retryDelayNanoseconds
         ) {
-            try await fetchOnce(
-                using: executable,
-                timeoutNanoseconds: timeoutNanoseconds,
-                makeConnection: makeConnection
-            )
+            try Task.checkCancellation()
+            return try await withSnapshot(on: makeConnection(executable), timeoutNanoseconds: timeoutNanoseconds) { $0 }
         }
     }
 
@@ -62,14 +61,13 @@ enum CodexClient {
         }
     }
 
-    private static func fetchOnce(
-        using executable: String,
+    private static func withSnapshot<Value: Sendable>(
+        on connection: CodexAppServerConnection,
         timeoutNanoseconds: UInt64,
-        makeConnection: (String) throws -> CodexAppServerConnection
-    ) async throws -> UsageSnapshot {
-        try Task.checkCancellation()
-        let connection = try makeConnection(executable)
+        perform: @escaping @Sendable (UsageSnapshot) async throws -> Value
+    ) async throws -> Value {
         defer { connection.stop() }
+        try Task.checkCancellation()
         try connection.start()
         try Task.checkCancellation()
 
@@ -80,31 +78,20 @@ enum CodexClient {
         )
         let fetchedAt = Date()
         return try await withTaskCancellationHandler {
-            try await withThrowingTaskGroup(of: FetchAttemptEvent.self) { group in
+            try await withThrowingTaskGroup(of: Value.self) { group in
                 group.addTask {
-                    .snapshot(
-                        try await readSnapshot(
-                            from: connection,
-                            fetchedAt: fetchedAt
-                        )
-                    )
+                    let snapshot = try await readSnapshot(from: connection, fetchedAt: fetchedAt)
+                    return try await perform(snapshot)
                 }
                 group.addTask {
                     try await Task.sleep(nanoseconds: timeoutNanoseconds)
-                    return .timedOut
+                    throw CodexClientError.timedOut
                 }
+                defer { group.cancelAll() }
                 guard let first = try await group.next() else {
                     throw CodexClientError.invalidResponse
                 }
-                switch first {
-                case let .snapshot(snapshot):
-                    group.cancelAll()
-                    return snapshot
-                case .timedOut:
-                    connection.stop()
-                    group.cancelAll()
-                    throw CodexClientError.timedOut
-                }
+                return first
             }
         } onCancel: {
             connection.stop()
@@ -283,7 +270,8 @@ enum CodexClient {
                 ResetCredit(
                     id: $0.id,
                     title: $0.title,
-                    expiresAt: $0.expiresAt.map { Date(timeIntervalSince1970: TimeInterval($0)) }
+                    expiresAt: $0.expiresAt.map { Date(timeIntervalSince1970: TimeInterval($0)) },
+                    resetType: $0.resetType
                 )
             }
             .sorted {
@@ -414,9 +402,60 @@ enum CodexClient {
         throw CodexClientError.invalidResponse
     }
 
-    private enum FetchAttemptEvent: Sendable {
-        case snapshot(UsageSnapshot)
-        case timedOut
+    enum ResetOutcome: String, Decodable, Sendable {
+        case reset, nothingToReset, noCredit, alreadyRedeemed
+    }
+
+    typealias AuthorizeReset = @MainActor @Sendable (UsageSnapshot) -> String?
+    typealias ConsumeReset = @Sendable (CodexProfile, @escaping AuthorizeReset) async throws -> ResetOutcome?
+
+    // Recheck the subscription and pace on the connection that will spend the
+    // credit. A write must never enter the usage reader's automatic retry loop.
+    static func consumeReset(
+        profile: CodexProfile,
+        authorize: @escaping AuthorizeReset
+    ) async throws -> ResetOutcome? {
+        guard let executable = ProviderExecutable.path(for: .codex) else { throw CodexClientError.cliNotFound }
+        let connection = try makeLiveConnection(using: executable, environment: environment(for: profile))
+        return try await consumeReset(on: connection, authorize: authorize)
+    }
+
+    static func consumeReset(
+        on connection: CodexAppServerConnection,
+        authorize: @escaping AuthorizeReset
+    ) async throws -> ResetOutcome? {
+        try await withSnapshot(on: connection, timeoutNanoseconds: timeoutNanoseconds) { snapshot in
+            guard let creditID = await authorize(snapshot) else { return nil }
+            try Task.checkCancellation()
+            let request = ResetRequest(params: .init(creditId: creditID))
+            var data = try JSONEncoder().encode(request)
+            data.append(0x0A)
+            try connection.input.write(contentsOf: data)
+            while let line = try await connection.readLine() {
+                guard let object = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
+                      object["id"] as? Int == request.id else { continue }
+                guard object["error"] == nil,
+                      let result = try JSONDecoder().decode(RPCResponse<ResetResponse>.self, from: line).result
+                else { throw CodexClientError.invalidResponse }
+                return result.outcome
+            }
+            throw CodexClientError.invalidResponse
+        }
+    }
+
+    private struct ResetRequest: Encodable {
+        let id = 5
+        let method = "account/rateLimitResetCredit/consume"
+        let params: Params
+
+        struct Params: Encodable {
+            let creditId: String
+            let idempotencyKey = UUID().uuidString
+        }
+    }
+
+    private struct ResetResponse: Decodable {
+        let outcome: ResetOutcome
     }
 }
 
@@ -636,6 +675,7 @@ private struct ResetCredits: Decodable {
 
 private struct ResetCreditPayload: Decodable {
     let id: String
+    let resetType: String?
     let status: String?
     let expiresAt: Int64?
     let title: String?

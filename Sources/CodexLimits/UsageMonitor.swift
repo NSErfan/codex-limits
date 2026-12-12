@@ -19,6 +19,8 @@ final class UsageMonitor: ObservableObject {
     @Published private(set) var isRefreshing = false
     @Published private(set) var errorMessage: String?
     @Published private(set) var refreshMessage: String?
+    @Published private(set) var resetMessage: String?
+    @Published private var resetSubscription: String?
     @Published private(set) var syncFolderName: String?
     @Published private(set) var syncErrorMessage: String?
 
@@ -26,6 +28,7 @@ final class UsageMonitor: ObservableObject {
     private static let historyInstallationIDKey = "historyInstallationID"
     private let defaults: UserDefaults
     private let fetchUsage: @Sendable () async throws -> UsageFetchResult
+    private let consumeReset: CodexClient.ConsumeReset
     private let recoveryDelaysNanoseconds: [UInt64]
     private let sleepBeforeRecovery: @Sendable (UInt64) async throws -> Void
     private let historyDirectory: URL
@@ -52,6 +55,7 @@ final class UsageMonitor: ObservableObject {
         widgetStore: WeeklyWidgetStore? = nil,
         fetchUsage: (@Sendable () async throws -> UsageSnapshot)? = nil,
         fetchResult: (@Sendable () async throws -> UsageFetchResult)? = nil,
+        consumeReset: @escaping CodexClient.ConsumeReset = { try await CodexClient.consumeReset(profile: $0, authorize: $1) },
         recoveryDelaysNanoseconds: [UInt64] = [
             2_000_000_000,
             10_000_000_000,
@@ -64,6 +68,8 @@ final class UsageMonitor: ObservableObject {
     ) {
         self.account = account
         self.defaults = defaults
+        self.consumeReset = consumeReset
+        resetSubscription = defaults.string(forKey: account.preferenceKey("automaticResetSubscription"))
         let provider = account.provider
         let localHistory = historyDirectory ?? Self.historyDirectory(account: account)
         self.historyDirectory = localHistory
@@ -262,6 +268,7 @@ final class UsageMonitor: ObservableObject {
                 refreshMessage = historyAvailabilityMessage
                 requiresLogin = false
                 requiresInstallation = false
+                await tryAutomaticReset(for: newSnapshot)
                 return true
             case let .cached(cached, nextRefreshAt):
                 nextAutomaticRefresh = nextRefreshAt
@@ -287,8 +294,67 @@ final class UsageMonitor: ObservableObject {
         return false
     }
 
+    var automaticResetEnabled: Bool {
+        guard let key = snapshot?.subscriptionKey else { return false }
+        return resetSubscription == key.rawValue
+    }
+
+    func setAutomaticResetEnabled(_ enabled: Bool) {
+        guard provider == .codex else { return }
+        resetSubscription = enabled ? snapshot?.subscriptionKey?.rawValue : nil
+        defaults.set(resetSubscription, forKey: account.preferenceKey("automaticResetSubscription"))
+    }
+
+    private func resetCandidate(in reading: UsageSnapshot) -> ResetCredit? {
+        guard lifecycle != .stopped, !Task.isCancelled, automaticResetEnabled,
+              reading.subscriptionKey == snapshot?.subscriptionKey,
+              let key = reading.subscriptionKey else { return nil }
+        let now = Date()
+        if let blockedUntil = defaults.object(forKey: "resetPendingUntil.\(key.rawValue)") as? Date,
+           blockedUntil > now { return nil }
+        let reserve = defaults.object(forKey: Self.safetyBufferKey) as? Double ?? 3
+        return BankedResetPace.candidate(in: reading, reserve: reserve, now: now)
+    }
+
+    private func tryAutomaticReset(for reading: UsageSnapshot) async {
+        guard let profile = account.codexProfile, reading == snapshot,
+              let key = reading.subscriptionKey, let candidate = resetCandidate(in: reading) else { return }
+        let pendingKey = "resetPendingUntil.\(key.rawValue)"
+        do {
+            let outcome = try await consumeReset(profile) { [weak self] fresh in
+                guard let self, let credit = self.resetCandidate(in: fresh),
+                      credit.id == candidate.id, let expiry = credit.expiresAt else { return nil }
+                // If the reply is lost, don't try a second credit on the same
+                // subscription, even after a relaunch or from the other profile.
+                self.defaults.set(expiry, forKey: pendingKey)
+                return credit.id
+            }
+            switch outcome {
+            case nil: return
+            case .reset:
+                resetMessage = "Banked reset used automatically at \(Date().formatted(date: .abbreviated, time: .shortened))."
+            case .nothingToReset:
+                defaults.removeObject(forKey: pendingKey)
+                resetMessage = "Codex reported nothing to reset. Your credit wasn’t used."
+                return
+            case .alreadyRedeemed, .noCredit:
+                resetMessage = "That banked reset was no longer available."
+            }
+        } catch {
+            resetMessage = "Couldn’t confirm the banked reset. Check usage in Codex."
+        }
+        // Read back the server's schedule without triggering another redemption.
+        guard lifecycle != .stopped else { return }
+        if case let .fetched(updated, _)? = try? await fetchUsage() {
+            await accept(updated, exchangeErrorMessage: nil)
+        } else {
+            resetMessage = (resetMessage ?? "") + " Refresh to update the balance."
+        }
+    }
+
     private func accept(_ newSnapshot: UsageSnapshot, exchangeErrorMessage: String?) async {
         guard snapshot == nil || newSnapshot.fetchedAt >= snapshot!.fetchedAt else { return }
+        if snapshot?.subscriptionKey != newSnapshot.subscriptionKey { resetMessage = nil }
         if newSnapshot != snapshot {
             let changedHistory = await selectHistory(for: newSnapshot)
             if let history {

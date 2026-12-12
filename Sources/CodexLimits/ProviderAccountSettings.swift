@@ -48,6 +48,9 @@ struct ProviderAccountSettings: View {
                 Text("Last reading: \(snapshot.fetchedAt.formatted(date: .abbreviated, time: .shortened))")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                if monitor.provider == .codex {
+                    BankedResetSettings(monitor: monitor, snapshot: snapshot)
+                }
             }
             if let message = login.message(for: monitor.account) {
                 Text(message).font(.caption).foregroundStyle(.secondary)

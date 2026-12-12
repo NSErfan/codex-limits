@@ -33,6 +33,7 @@ struct ResetCredit: Codable, Equatable, Identifiable, Sendable {
     let id: String
     let title: String?
     let expiresAt: Date?
+    var resetType: String? = nil
 }
 
 struct UsageSnapshot: Codable, Equatable, Sendable {

@@ -294,6 +294,7 @@ struct UsageDashboardView: View {
             Divider()
             Text(BankedResetPresentation.hint(hasSelection: !paceTargetCreditID.isEmpty))
             Text("Selecting a pacing target does not use a banked reset.")
+            Text("Manage automatic use in Settings → Accounts.")
         } label: {
             bankedResetsLabel(resetCredits)
         }

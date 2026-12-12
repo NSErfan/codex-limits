@@ -244,6 +244,12 @@ Choose **7 days** for a scrollable week of the selected period's recorded histor
 
 When Codex reports banked resets, select an eligible reset from the **Banked resets** menu or its chart marker to pace toward its expiry. Select it again to return to the scheduled reset. This changes the pacing calculation, including **Today’s pace**; it does not redeem the reset. Desktop widgets continue to use the scheduled window reset.
 
+**Settings → Accounts → Automatically use expiring banked resets** is a separate opt-in for each Codex account and subscription. It is off by default. Turning it on checks usage immediately. While the menu-bar app is running, each fresh check can spend the earliest expiring banked reset during its final 60 minutes. The background history collector never spends resets.
+
+The app compares the usable weekly balance divided by the time until the scheduled reset with a full allowance spread over seven days. It subtracts your reserve from both balances and ignores custom pacing targets and the five-hour balance. It spends a credit only if the new pace is higher. With a 3% reserve and 25% left, two days remaining gives you 11% per day, so resetting to about 13.86% per day helps. With one day left you have 22% per day, so it keeps the credit.
+
+Redemption replaces the weekly reset schedule. The app checks the account, credit and pace again before requesting a reset through Codex CLI, then reads back the schedule Codex reports. If the CLI cannot identify the subscription, reset type or expiry, the app skips automatic use. Codex may decline a reset; see [how Codex resets work](https://help.openai.com/en/articles/20001498-how-resets-work-in-codex).
+
 ### Custom burndown target
 
 **Option-click a future time on the Window chart** to pace toward that time.
